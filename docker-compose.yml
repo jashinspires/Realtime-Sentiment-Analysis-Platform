@@ -1,0 +1,149 @@
+services:
+  # Database Service - PostgreSQL 15+
+  database:
+    image: postgres:15-alpine
+    container_name: sentiment_database
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentiment_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentiment_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-sentiment_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentiment_user} -d ${POSTGRES_DB:-sentiment_db}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+  # Message Queue Service - Redis 7+ with Streams
+  redis:
+    image: redis:7-alpine
+    container_name: sentiment_redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+  # Ingester Service - Generates and publishes posts to Redis Stream
+  ingester:
+    build:
+      context: ./ingester
+      dockerfile: Dockerfile
+    container_name: sentiment_ingester
+    environment:
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-social_posts_stream}
+      POSTS_PER_MINUTE: ${POSTS_PER_MINUTE:-60}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+  # Worker Service - Consumes posts, runs AI analysis, stores results
+  # Note: Scales horizontally via consumer groups (replicas: 2 for ~2+ msg/sec throughput)
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    environment:
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-social_posts_stream}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-sentiment_workers}
+      POSTGRES_USER: ${POSTGRES_USER:-sentiment_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentiment_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-sentiment_db}
+      POSTGRES_HOST: ${POSTGRES_HOST:-database}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sentiment_user}:${POSTGRES_PASSWORD:-sentiment_pass}@${POSTGRES_HOST:-database}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-sentiment_db}
+      HUGGINGFACE_MODEL: ${HUGGINGFACE_MODEL:-distilbert-base-uncased-finetuned-sst-2-english}
+      EMOTION_MODEL: ${EMOTION_MODEL:-j-hartmann/emotion-english-distilroberta-base}
+      EXTERNAL_LLM_PROVIDER: ${EXTERNAL_LLM_PROVIDER:-groq}
+      EXTERNAL_LLM_API_KEY: ${EXTERNAL_LLM_API_KEY:-}
+      EXTERNAL_LLM_MODEL: ${EXTERNAL_LLM_MODEL:-llama-3.1-8b-instant}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    deploy:
+      replicas: 2
+    depends_on:
+      redis:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+  # Backend API Service - REST endpoints and WebSocket
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sentiment_backend
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-social_posts_stream}
+      REDIS_CACHE_PREFIX: ${REDIS_CACHE_PREFIX:-sentiment_cache}
+      POSTGRES_USER: ${POSTGRES_USER:-sentiment_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentiment_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-sentiment_db}
+      POSTGRES_HOST: ${POSTGRES_HOST:-database}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sentiment_user}:${POSTGRES_PASSWORD:-sentiment_pass}@${POSTGRES_HOST:-database}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-sentiment_db}
+      API_HOST: ${API_HOST:-0.0.0.0}
+      API_PORT: ${API_PORT:-8000}
+      ALERT_NEGATIVE_RATIO_THRESHOLD: ${ALERT_NEGATIVE_RATIO_THRESHOLD:-2.0}
+      ALERT_WINDOW_MINUTES: ${ALERT_WINDOW_MINUTES:-5}
+      ALERT_MIN_POSTS: ${ALERT_MIN_POSTS:-10}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+  # Frontend Dashboard Service - React with Vite
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sentiment_frontend
+    ports:
+      - "3000:3000"
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+      VITE_WS_URL: ${VITE_WS_URL:-ws://localhost:8000}
+    depends_on:
+      - backend
+    networks:
+      - sentiment_network
+    restart: unless-stopped
+
+networks:
+  sentiment_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:

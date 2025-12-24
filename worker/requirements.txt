@@ -1,0 +1,19 @@
+# Database
+sqlalchemy[asyncio]==2.0.25
+asyncpg==0.29.0
+greenlet==3.0.3
+
+# Redis
+redis==5.0.1
+
+# AI/ML - use CPU-only torch (smaller, faster download)
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+transformers
+accelerate
+
+# HTTP client for external APIs
+httpx==0.26.0
+
+# Utilities
+python-dotenv==1.0.0
